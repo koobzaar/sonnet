@@ -30,7 +30,7 @@ pub fn all_supported_extensions() -> Vec<&'static str> {
 /// Builds the command line invoked by Windows Explorer when the user clicks a precision tier.
 pub fn build_command_line(exe_path: &Path, model: WhisperModel) -> String {
     format!(
-        "\"{}\" transcribe \"%1\" --model {} --pause",
+        "\"{}\" transcribe \"%1\" --model {} --gui",
         exe_path.display(),
         model.id()
     )
@@ -258,7 +258,7 @@ mod tests {
         let cmd = build_command_line(exe, WhisperModel::LargeV3Turbo);
         assert_eq!(
             cmd,
-            r#""C:\Users\Test\AppData\Local\whisper-shell\whisper-shell.exe" transcribe "%1" --model large-v3-turbo --pause"#
+            r#""C:\Users\Test\AppData\Local\whisper-shell\whisper-shell.exe" transcribe "%1" --model large-v3-turbo --gui"#
         );
     }
 }

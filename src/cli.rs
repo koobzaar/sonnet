@@ -1,12 +1,13 @@
 use crate::audio::decode_to_whisper_pcm;
 use crate::config::AppConfig;
+use crate::gui::{run_installer_gui, run_transcribe_gui};
 use crate::models::{
     ensure_model_downloaded, format_bytes, models_dir, remove_model, WhisperModel,
 };
 use crate::output::{write_outputs, OutputFormat};
 use crate::registry::{install_context_menu, query_status, uninstall_context_menu};
-use crate::transcribe::{transcribe_samples, TranscribeOptions};
-use anyhow::{Context, Result};
+use crate::transcribe::{hardware_summary, transcribe_samples, TranscribeOptions};
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 #[command(
     name = "whisper-shell",
     version,
-    about = "Windows right-click context menu to transcribe audio & video locally using OpenAI Whisper"
+    about = "Windows right-click context menu to transcribe audio & video locally using OpenAI Whisper (GPU-accelerated)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -24,7 +25,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Install the Windows Explorer right-click "Transcribe with Whisper" menu (no admin needed)
+    /// Add the Windows Explorer right-click "Transcribe with Whisper" menu (no admin needed)
     Install {
         /// Point the context menu to the current executable path instead of copying to %LOCALAPPDATA%
         #[arg(long)]
@@ -32,7 +33,7 @@ pub enum Commands {
     },
     /// Remove the Windows Explorer right-click menu entries
     Uninstall,
-    /// Show installation status, configuration, and cached Whisper models
+    /// Show installation status, GPU/CPU accelerator, configuration, and cached Whisper models
     Status,
     /// Transcribe an audio or video file locally using OpenAI Whisper
     Transcribe(TranscribeArgs),
@@ -48,7 +49,7 @@ pub enum Commands {
     },
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct TranscribeArgs {
     /// Path to the audio or video file to transcribe
     pub file: PathBuf,
@@ -73,7 +74,15 @@ pub struct TranscribeArgs {
     #[arg(short = 'j', long)]
     pub threads: Option<usize>,
 
-    /// Wait for Enter before exiting (used when launched from Windows Explorer)
+    /// Force CPU execution even when a compatible GPU is available
+    #[arg(long)]
+    pub cpu: bool,
+
+    /// Show native GUI progress window instead of terminal output (used by Explorer context menu)
+    #[arg(long)]
+    pub gui: bool,
+
+    /// Wait for Enter before exiting in CLI mode
     #[arg(long)]
     pub pause: bool,
 }
@@ -117,20 +126,24 @@ pub enum ConfigAction {
 
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        None => run_interactive_wizard(),
+        None => run_installer_gui(),
         Some(Commands::Install { in_place }) => cmd_install(in_place),
         Some(Commands::Uninstall) => cmd_uninstall(),
         Some(Commands::Status) => cmd_status(),
         Some(Commands::Transcribe(args)) => {
-            let pause = args.pause;
-            let result = cmd_transcribe(args);
-            if pause {
-                if let Err(ref err) = result {
-                    eprintln!("\nError: {err:#}");
+            if args.gui {
+                run_transcribe_gui(args)
+            } else {
+                let pause = args.pause;
+                let result = cmd_transcribe_cli(args);
+                if pause {
+                    if let Err(ref err) = result {
+                        eprintln!("\nError: {err:#}");
+                    }
+                    wait_for_enter();
                 }
-                wait_for_enter();
+                result
             }
-            result
         }
         Some(Commands::Models { action }) => match action {
             ModelsAction::List => cmd_models_list(),
@@ -162,10 +175,11 @@ pub fn run(cli: Cli) -> Result<()> {
 fn cmd_install(in_place: bool) -> Result<()> {
     let exe_path = install_context_menu(in_place)?;
     let exts = crate::registry::all_supported_extensions();
-    println!("Installed 'Transcribe with Whisper' right-click context menu!");
-    println!("  Executable : {}", exe_path.display());
-    println!("  Extensions : {} audio & video formats", exts.len());
-    println!("  Precision  : Tiny, Base, Small, Medium, Large v3 Turbo, Large v3");
+    println!("Added 'Transcribe with Whisper' to Windows Explorer right-click menu!");
+    println!("  Executable  : {}", exe_path.display());
+    println!("  Accelerator : {}", hardware_summary());
+    println!("  Extensions  : {} audio & video formats", exts.len());
+    println!("  Precision   : Tiny, Base, Small, Medium, Large v3 Turbo, Large v3");
     println!();
     println!("Tip (Windows 11): Right-click any audio/video file -> 'Show more options'");
     println!("(or press Shift + Right-Click) -> 'Transcribe with Whisper'.");
@@ -176,7 +190,7 @@ fn cmd_uninstall() -> Result<()> {
     let removed = uninstall_context_menu()?;
     if removed > 0 {
         println!(
-            "Uninstalled 'Transcribe with Whisper' context menu ({removed} extension entries removed)."
+            "Removed 'Transcribe with Whisper' from right-click menu ({removed} extension entries removed)."
         );
     } else {
         println!("Context menu was not installed (no registry entries found).");
@@ -191,6 +205,7 @@ fn cmd_status() -> Result<()> {
 
     println!("whisper-shell v{}", env!("CARGO_PKG_VERSION"));
     println!("--------------------------------------------------");
+    println!("Accelerator  : {}", hardware_summary());
     if status.registered_extensions > 0 {
         println!(
             "Context menu : Installed ({}/{} extensions)",
@@ -220,7 +235,7 @@ fn cmd_status() -> Result<()> {
     Ok(())
 }
 
-fn cmd_transcribe(args: TranscribeArgs) -> Result<()> {
+fn cmd_transcribe_cli(args: TranscribeArgs) -> Result<()> {
     let cfg = AppConfig::load()?;
     let formats = args
         .format
@@ -233,10 +248,15 @@ fn cmd_transcribe(args: TranscribeArgs) -> Result<()> {
     println!("==================================================");
     println!("  whisper-shell — Local OpenAI Whisper");
     println!("==================================================");
-    println!("  File      : {}", args.file.display());
-    println!("  Precision : {} ({})", args.model.id(), args.model.description());
-    println!("  Language  : {language}");
-    println!("  Formats   : {}", format_list(&formats));
+    println!("  File        : {}", args.file.display());
+    println!(
+        "  Precision   : {} ({})",
+        args.model.id(),
+        args.model.description()
+    );
+    println!("  Accelerator : {}", hardware_summary());
+    println!("  Language    : {language}");
+    println!("  Formats     : {}", format_list(&formats));
     println!();
 
     // 1. Ensure Whisper model is cached locally
@@ -253,10 +273,15 @@ fn cmd_transcribe(args: TranscribeArgs) -> Result<()> {
     // 3. Run OpenAI Whisper transcription
     println!("Running Whisper '{}' model...", args.model.id());
     let options = TranscribeOptions {
+        model: Some(args.model),
         language: Some(language),
         translate,
         threads,
-        show_progress: true,
+        force_cpu: args.cpu,
+        show_cli_progress: true,
+        on_progress: None,
+        on_segment: None,
+        cancel: None,
     };
     let result = transcribe_samples(&model_path, &decoded.samples, &options)?;
 
@@ -265,6 +290,7 @@ fn cmd_transcribe(args: TranscribeArgs) -> Result<()> {
 
     println!();
     println!("Transcription complete!");
+    println!("  Engine            : {}", result.accelerator.short_label());
     if let Some(lang) = &result.detected_language {
         println!("  Detected language : {lang}");
     }
@@ -344,116 +370,12 @@ fn cmd_config_set(
     cmd_config_show()
 }
 
-fn run_interactive_wizard() -> Result<()> {
-    loop {
-        let status = query_status()?;
-        let cfg = AppConfig::load()?;
-        println!();
-        println!("==================================================");
-        println!("  whisper-shell v{} — Local OpenAI Whisper", env!("CARGO_PKG_VERSION"));
-        println!("==================================================");
-        if status.registered_extensions > 0 {
-            println!(
-                "  Context menu : Installed ({}/{} extensions)",
-                status.registered_extensions, status.total_extensions
-            );
-        } else {
-            println!("  Context menu : Not installed");
-        }
-        println!("  Outputs      : {}", format_list(&cfg.formats));
-        println!("  Language     : {}", cfg.language);
-        println!("  Models dir   : {}", models_dir()?.display());
-        println!();
-        println!("  1) Install right-click context menu");
-        println!("  2) Uninstall right-click context menu");
-        println!("  3) Configure output formats (txt / srt / vtt)");
-        println!("  4) Set default language (auto, en, pt, es, ...)");
-        println!("  5) Pre-download a Whisper model");
-        println!("  6) List Whisper models");
-        println!("  0) Exit");
-        println!();
-
-        let choice = prompt("Choose an option [0-6]: ")?;
-        println!();
-        match choice.as_str() {
-            "1" => {
-                if let Err(err) = cmd_install(false) {
-                    eprintln!("Error: {err:#}");
-                }
-            }
-            "2" => {
-                if let Err(err) = cmd_uninstall() {
-                    eprintln!("Error: {err:#}");
-                }
-            }
-            "3" => {
-                println!("Available formats: txt, srt, vtt");
-                println!("Examples: 'txt' or 'txt,srt' or 'txt,srt,vtt'");
-                let input = prompt("Output formats: ")?;
-                let parsed: Vec<OutputFormat> = input
-                    .split(',')
-                    .filter_map(|part| match part.trim().to_lowercase().as_str() {
-                        "txt" => Some(OutputFormat::Txt),
-                        "srt" => Some(OutputFormat::Srt),
-                        "vtt" => Some(OutputFormat::Vtt),
-                        _ => None,
-                    })
-                    .collect();
-                if parsed.is_empty() {
-                    println!("No valid formats entered; keeping existing setting.");
-                } else if let Err(err) = cmd_config_set(Some(parsed), None, None, None) {
-                    eprintln!("Error: {err:#}");
-                }
-            }
-            "4" => {
-                let lang = prompt("Default language code ('auto', 'en', 'pt', 'es', ...): ")?;
-                if !lang.is_empty() {
-                    if let Err(err) = cmd_config_set(None, Some(lang), None, None) {
-                        eprintln!("Error: {err:#}");
-                    }
-                }
-            }
-            "5" => {
-                for (idx, m) in WhisperModel::ALL.iter().enumerate() {
-                    println!("  {}) {} — {}", idx + 1, m.menu_label(), m.description());
-                }
-                let pick = prompt("Select model to download [1-6, or Enter to cancel]: ")?;
-                if let Ok(num) = pick.parse::<usize>() {
-                    if let Some(&model) = WhisperModel::ALL.get(num.wrapping_sub(1)) {
-                        if let Err(err) = ensure_model_downloaded(model) {
-                            eprintln!("Error: {err:#}");
-                        }
-                    }
-                }
-            }
-            "6" => {
-                if let Err(err) = cmd_models_list() {
-                    eprintln!("Error: {err:#}");
-                }
-            }
-            "0" | "q" | "quit" | "exit" => break,
-            _ => println!("Unknown option '{choice}'."),
-        }
-    }
-    Ok(())
-}
-
 fn format_list(formats: &[OutputFormat]) -> String {
     formats
         .iter()
         .map(|f| f.extension())
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn prompt(label: &str) -> Result<String> {
-    print!("{label}");
-    io::stdout().flush().context("Failed flushing stdout")?;
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .context("Failed reading input")?;
-    Ok(line.trim().to_string())
 }
 
 fn wait_for_enter() {
@@ -480,7 +402,7 @@ mod tests {
             "txt,srt",
             "--language",
             "pt",
-            "--pause",
+            "--gui",
         ])
         .expect("should parse transcribe args");
 
@@ -490,14 +412,15 @@ mod tests {
                 assert_eq!(args.model, WhisperModel::LargeV3Turbo);
                 assert_eq!(args.format, Some(vec![OutputFormat::Txt, OutputFormat::Srt]));
                 assert_eq!(args.language.as_deref(), Some("pt"));
-                assert!(args.pause);
+                assert!(args.gui);
+                assert!(!args.cpu);
             }
             other => panic!("unexpected command: {other:?}"),
         }
     }
 
     #[test]
-    fn parses_no_args_as_interactive_mode() {
+    fn parses_no_args_as_installer_gui_mode() {
         let cli = Cli::try_parse_from(["whisper-shell"]).expect("should parse empty args");
         assert!(cli.command.is_none());
     }
