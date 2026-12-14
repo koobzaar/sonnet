@@ -1,0 +1,42 @@
+[package]
+name = "whisper-shell"
+version = "0.1.0"
+edition = "2021"
+description = "Windows right-click context menu to transcribe audio and video files locally with OpenAI Whisper"
+license = "MIT"
+repository = "https://github.com/koobzaar/whisper-shell"
+readme = "README.md"
+keywords = ["whisper", "transcription", "windows", "context-menu", "openai"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[[bin]]
+name = "whisper-shell"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+indicatif = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+symphonia = { version = "0.5", features = ["all"] }
+toml = "0.8"
+whisper-rs = "0.16"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

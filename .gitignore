@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+*.part
+*.bin
+*.txt
+!SHA256SUMS.txt
+*.srt
+*.vtt
+dist/
+.DS_Store
+Thumbs.db
