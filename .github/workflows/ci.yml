@@ -11,6 +11,7 @@ jobs:
     runs-on: windows-latest
     env:
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      CARGO_TARGET_DIR: C:\t
     steps:
       - uses: actions/checkout@v4
 
