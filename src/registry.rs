@@ -4,9 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Registry key name used under `HKCU\Software\Classes\SystemFileAssociations\<ext>\shell\`.
-pub const MENU_KEY_NAME: &str = "WhisperShell";
+pub const MENU_KEY_NAME: &str = "Sonnet";
+/// Legacy registry key name from earlier versions, cleaned up automatically on install/uninstall.
+const LEGACY_MENU_KEY_NAME: &str = "WhisperShell";
 /// Label displayed in Windows Explorer's right-click context menu.
-pub const MENU_LABEL: &str = "Transcribe with Whisper";
+pub const MENU_LABEL: &str = "Transcribe with Sonnet";
 
 /// Audio extensions registered for the right-click context menu.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
@@ -47,16 +49,16 @@ pub struct InstallStatus {
     pub installed_exe_exists: bool,
 }
 
-/// Default stable installation path for `whisper-shell.exe` (`%LOCALAPPDATA%\whisper-shell\whisper-shell.exe`).
+/// Default stable installation path for `sonnet.exe` (`%LOCALAPPDATA%\sonnet\sonnet.exe`).
 pub fn installed_binary_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join("whisper-shell.exe"))
+    Ok(data_dir()?.join("sonnet.exe"))
 }
 
-/// Installs the cascading "Transcribe with Whisper" right-click context menu for the current user
+/// Installs the cascading "Transcribe with Sonnet" right-click context menu for the current user
 /// (no Administrator privileges required).
 ///
 /// Unless `in_place` is true, copies the current executable to
-/// `%LOCALAPPDATA%\whisper-shell\whisper-shell.exe` so moving or deleting the original download
+/// `%LOCALAPPDATA%\sonnet\sonnet.exe` so moving or deleting the original download
 /// does not break the right-click menu.
 #[cfg(windows)]
 pub fn install_context_menu(in_place: bool) -> Result<PathBuf> {
@@ -75,15 +77,19 @@ pub fn install_context_menu(in_place: bool) -> Result<PathBuf> {
     };
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let icon_value = format!("{},0", target_exe.display());
+    let icon_value = format!("\"{}\",0", target_exe.display());
     let version = env!("CARGO_PKG_VERSION");
 
     for ext in all_supported_extensions() {
         let base_path = format!(
             r"Software\Classes\SystemFileAssociations\{ext}\shell\{MENU_KEY_NAME}"
         );
-        // Clean previous version's subkeys/values so upgrades never leave stale entries behind.
+        // Clean previous version's subkeys/values (including legacy WhisperShell key) so upgrades never leave stale entries behind.
         let _ = hkcu.delete_subkey_all(&base_path);
+        let legacy_path = format!(
+            r"Software\Classes\SystemFileAssociations\{ext}\shell\{LEGACY_MENU_KEY_NAME}"
+        );
+        let _ = hkcu.delete_subkey_all(&legacy_path);
 
         let (menu_key, _) = hkcu
             .create_subkey(&base_path)
@@ -123,7 +129,7 @@ pub fn install_context_menu(_in_place: bool) -> Result<PathBuf> {
     anyhow::bail!("Windows Explorer context menu installation is only supported on Windows.");
 }
 
-/// Removes all "Transcribe with Whisper" right-click context menu entries for the current user.
+/// Removes all "Transcribe with Sonnet" right-click context menu entries for the current user.
 #[cfg(windows)]
 pub fn uninstall_context_menu() -> Result<usize> {
     use winreg::enums::HKEY_CURRENT_USER;
@@ -144,6 +150,10 @@ pub fn uninstall_context_menu() -> Result<usize> {
                     .with_context(|| format!("Failed removing registry key HKCU\\{base_path}"));
             }
         }
+        let legacy_path = format!(
+            r"Software\Classes\SystemFileAssociations\{ext}\shell\{LEGACY_MENU_KEY_NAME}"
+        );
+        let _ = hkcu.delete_subkey_all(&legacy_path);
     }
 
     notify_shell_associations_changed();
@@ -171,12 +181,31 @@ pub fn query_status() -> Result<InstallStatus> {
         let base_path = format!(
             r"Software\Classes\SystemFileAssociations\{ext}\shell\{MENU_KEY_NAME}"
         );
+        let legacy_path = format!(
+            r"Software\Classes\SystemFileAssociations\{ext}\shell\{LEGACY_MENU_KEY_NAME}"
+        );
         if let Ok(key) = hkcu.open_subkey(&base_path) {
             registered += 1;
             if installed_version.is_none() {
                 if let Ok(ver) = key.get_value::<String, _>("Version") {
                     installed_version = Some(ver);
                 }
+            }
+            if sample_cmd.is_none() {
+                let cmd_path = format!(r"shell\{}\command", WhisperModel::Tiny.registry_subkey());
+                if let Ok(cmd_key) = key.open_subkey(&cmd_path) {
+                    if let Ok(val) = cmd_key.get_value::<String, _>("") {
+                        sample_cmd = Some(val);
+                    }
+                }
+            }
+        } else if let Ok(key) = hkcu.open_subkey(&legacy_path) {
+            registered += 1;
+            if installed_version.is_none() {
+                let ver = key
+                    .get_value::<String, _>("Version")
+                    .unwrap_or_else(|_| "0.1.0".to_string());
+                installed_version = Some(format!("{ver} (legacy)"));
             }
             if sample_cmd.is_none() {
                 let cmd_path = format!(r"shell\{}\command", WhisperModel::Tiny.registry_subkey());
@@ -233,8 +262,9 @@ fn copy_self_if_needed(src: &Path, dest: &Path) -> Result<()> {
     // 1. Copy new exe to `.new`
     // 2. Rename existing `.exe` to `.old` (allowed on Windows even if locked/running)
     // 3. Rename `.new` into place, then best-effort remove `.old`
-    let staging = dest.with_extension("exe.new");
-    let backup = dest.with_extension("exe.old");
+    let pid = std::process::id();
+    let staging = dest.with_file_name(format!("sonnet.exe.{pid}.new"));
+    let backup = dest.with_file_name(format!("sonnet.exe.{pid}.old"));
     let _ = fs::remove_file(&backup);
     let _ = fs::remove_file(&staging);
 
@@ -306,11 +336,11 @@ mod tests {
 
     #[test]
     fn builds_valid_explorer_command_line() {
-        let exe = Path::new(r"C:\Users\Test\AppData\Local\whisper-shell\whisper-shell.exe");
+        let exe = Path::new(r"C:\Users\Test\AppData\Local\sonnet\sonnet.exe");
         let cmd = build_command_line(exe, WhisperModel::LargeV3Turbo);
         assert_eq!(
             cmd,
-            r#""C:\Users\Test\AppData\Local\whisper-shell\whisper-shell.exe" transcribe "%1" --model large-v3-turbo --gui"#
+            r#""C:\Users\Test\AppData\Local\sonnet\sonnet.exe" transcribe "%1" --model large-v3-turbo --gui"#
         );
     }
 }

@@ -2655,6 +2655,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonnet"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "directories",
+ "eframe",
+ "indicatif",
+ "reqwest",
+ "serde",
+ "symphonia",
+ "toml 0.8.23",
+ "whisper-rs",
+ "windows",
+ "winreg",
+ "winresource",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3512,25 +3531,6 @@ dependencies = [
  "cmake",
  "fs_extra",
  "semver",
-]
-
-[[package]]
-name = "whisper-shell"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "directories",
- "eframe",
- "indicatif",
- "reqwest",
- "serde",
- "symphonia",
- "toml 0.8.23",
- "whisper-rs",
- "windows",
- "winreg",
- "winresource",
 ]
 
 [[package]]

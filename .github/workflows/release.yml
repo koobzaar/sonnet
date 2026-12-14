@@ -17,8 +17,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $pkgVersion = "v$($Matches[1])"
+            if ($tag -ne $pkgVersion) {
+              throw "Tag '$tag' does not match Cargo.toml version '$pkgVersion'."
+            }
+            Write-Host "Verified release tag $tag matches Cargo.toml."
+          } else {
+            throw "Could not read version from Cargo.toml."
+          }
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          cache: true
+          install_runtime: true
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -33,35 +55,30 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item target\release\whisper-shell.exe dist\whisper-shell.exe
+          Copy-Item target\release\sonnet.exe dist\sonnet.exe
           Copy-Item README.md dist\README.md
           Copy-Item LICENSE dist\LICENSE
-          Compress-Archive -Path dist\whisper-shell.exe, dist\README.md, dist\LICENSE -DestinationPath dist\whisper-shell-windows-x86_64.zip -Force
-          $exeHash = (Get-FileHash dist\whisper-shell.exe -Algorithm SHA256).Hash.ToLower()
-          $zipHash = (Get-FileHash dist\whisper-shell-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          Compress-Archive -Path dist\sonnet.exe, dist\README.md, dist\LICENSE -DestinationPath dist\sonnet-windows-x86_64.zip -Force
+          $exeHash = (Get-FileHash dist\sonnet.exe -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash dist\sonnet-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
           @(
-            "$exeHash  whisper-shell.exe"
-            "$zipHash  whisper-shell-windows-x86_64.zip"
+            "$exeHash  sonnet.exe"
+            "$zipHash  sonnet-windows-x86_64.zip"
           ) | Set-Content -Encoding ascii dist\SHA256SUMS.txt
 
       - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag.StartsWith("v")) {
-            Write-Host "Manual dispatch without tag; skipping release publish."
-            exit 0
-          }
-          $exists = $true
-          try {
-            gh release view $tag | Out-Null
-          } catch {
-            $exists = $false
-          }
+          gh release view $tag 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+
+          $PSNativeCommandUseErrorActionPreference = $true
           if ($exists) {
-            gh release upload $tag dist\whisper-shell.exe dist\whisper-shell-windows-x86_64.zip dist\SHA256SUMS.txt --clobber
+            gh release upload $tag dist\sonnet.exe dist\sonnet-windows-x86_64.zip dist\SHA256SUMS.txt --clobber
           } else {
-            gh release create $tag dist\whisper-shell.exe dist\whisper-shell-windows-x86_64.zip dist\SHA256SUMS.txt --title "whisper-shell $tag" --generate-notes
+            gh release create $tag dist\sonnet.exe dist\sonnet-windows-x86_64.zip dist\SHA256SUMS.txt --title "Sonnet $tag" --generate-notes
           }

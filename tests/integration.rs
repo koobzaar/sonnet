@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
-use whisper_shell::output::{write_outputs, OutputFormat, TranscriptSegment};
+use sonnet::output::{write_outputs, OutputFormat, TranscriptSegment};
 
 fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_whisper-shell"))
+    PathBuf::from(env!("CARGO_BIN_EXE_sonnet"))
 }
 
 #[test]
@@ -11,7 +11,7 @@ fn cli_help_and_version_succeed() {
     let help = Command::new(bin_path())
         .arg("--help")
         .output()
-        .expect("failed running whisper-shell --help");
+        .expect("failed running sonnet --help");
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("transcribe"));
@@ -21,20 +21,20 @@ fn cli_help_and_version_succeed() {
     let version = Command::new(bin_path())
         .arg("--version")
         .output()
-        .expect("failed running whisper-shell --version");
+        .expect("failed running sonnet --version");
     assert!(version.status.success());
 }
 
 #[test]
 fn cli_config_set_and_show_in_isolated_data_dir() {
     let temp_dir = std::env::temp_dir().join(format!(
-        "whisper_shell_int_test_{}",
+        "sonnet_int_test_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&temp_dir);
 
     let set_out = Command::new(bin_path())
-        .env("WHISPER_SHELL_DATA_DIR", &temp_dir)
+        .env("SONNET_DATA_DIR", &temp_dir)
         .args(["config", "set", "--formats", "txt,srt", "--language", "en"])
         .output()
         .expect("failed running config set");
@@ -45,7 +45,7 @@ fn cli_config_set_and_show_in_isolated_data_dir() {
     );
 
     let show_out = Command::new(bin_path())
-        .env("WHISPER_SHELL_DATA_DIR", &temp_dir)
+        .env("SONNET_DATA_DIR", &temp_dir)
         .args(["config", "show"])
         .output()
         .expect("failed running config show");
@@ -55,7 +55,7 @@ fn cli_config_set_and_show_in_isolated_data_dir() {
     assert!(stdout.contains("Language    : en"), "unexpected stdout: {stdout}");
 
     let models_out = Command::new(bin_path())
-        .env("WHISPER_SHELL_DATA_DIR", &temp_dir)
+        .env("SONNET_DATA_DIR", &temp_dir)
         .args(["models", "list"])
         .output()
         .expect("failed running models list");
@@ -70,7 +70,7 @@ fn cli_config_set_and_show_in_isolated_data_dir() {
 #[test]
 fn writes_sibling_txt_srt_and_vtt_files() {
     let temp_dir = std::env::temp_dir().join(format!(
-        "whisper_shell_out_test_{}",
+        "sonnet_out_test_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&temp_dir);

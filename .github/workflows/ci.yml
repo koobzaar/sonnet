@@ -17,11 +17,17 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          cache: true
+          install_runtime: true
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit and integration tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
       - name: Build release binary
         run: cargo build --release --locked

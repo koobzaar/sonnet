@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::ffi::OsString;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -41,29 +42,30 @@ pub struct TranscriptSegment {
     pub text: String,
 }
 
-/// Computes the output path right next to the input audio/video file.
+/// Computes the output path right next to the input audio/video file,
+/// preserving non-UTF-8 OS filenames cleanly.
 pub fn output_path_for(input_path: &Path, format: OutputFormat) -> PathBuf {
     let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = input_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("transcript");
-    parent.join(format!("{stem}.{}", format.extension()))
+    let mut name = match input_path.file_stem() {
+        Some(stem) if !stem.is_empty() => stem.to_os_string(),
+        _ => OsString::from("transcript"),
+    };
+    name.push(".");
+    name.push(format.extension());
+    parent.join(name)
 }
 
 /// Formats segments into a clean plain-text transcript.
 pub fn format_txt(segments: &[TranscriptSegment]) -> String {
-    let lines: Vec<&str> = segments
-        .iter()
-        .map(|s| s.text.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return String::new();
+    let mut out = String::new();
+    for seg in segments {
+        let trimmed = seg.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
     out
 }
 
@@ -76,11 +78,15 @@ pub fn format_srt(segments: &[TranscriptSegment]) -> String {
         if text.is_empty() {
             continue;
         }
-        out.push_str(&format!(
-            "{index}\n{} --> {}\n{text}\n\n",
-            format_timestamp(seg.start_ms, ','),
-            format_timestamp(seg.end_ms, ',')
-        ));
+        let start = seg.start_ms.max(0);
+        let end = seg.end_ms.max(start);
+        let _ = writeln!(out, "{index}");
+        write_timestamp(&mut out, start, ',');
+        out.push_str(" --> ");
+        write_timestamp(&mut out, end, ',');
+        out.push('\n');
+        out.push_str(text);
+        out.push_str("\n\n");
         index += 1;
     }
     out
@@ -94,23 +100,51 @@ pub fn format_vtt(segments: &[TranscriptSegment]) -> String {
         if text.is_empty() {
             continue;
         }
-        out.push_str(&format!(
-            "{} --> {}\n{text}\n\n",
-            format_timestamp(seg.start_ms, '.'),
-            format_timestamp(seg.end_ms, '.')
-        ));
+        let start = seg.start_ms.max(0);
+        let end = seg.end_ms.max(start);
+        write_timestamp(&mut out, start, '.');
+        out.push_str(" --> ");
+        write_timestamp(&mut out, end, '.');
+        out.push('\n');
+        // WebVTT cues cannot contain blank lines or raw "-->" sequences.
+        let mut wrote_line = false;
+        for line in text.lines() {
+            let trimmed_line = line.trim();
+            if trimmed_line.is_empty() {
+                continue;
+            }
+            if wrote_line {
+                out.push('\n');
+            }
+            if trimmed_line.contains("-->") {
+                out.push_str(&trimmed_line.replace("-->", "->"));
+            } else {
+                out.push_str(trimmed_line);
+            }
+            wrote_line = true;
+        }
+        out.push_str("\n\n");
     }
     out
 }
 
 /// Formats milliseconds as `HH:MM:SS<sep>mmm`.
 pub fn format_timestamp(ms: i64, decimal_sep: char) -> String {
+    let mut out = String::with_capacity(12);
+    write_timestamp(&mut out, ms, decimal_sep);
+    out
+}
+
+fn write_timestamp(out: &mut String, ms: i64, decimal_sep: char) {
     let clamped = ms.max(0);
     let hours = clamped / 3_600_000;
     let minutes = (clamped % 3_600_000) / 60_000;
     let seconds = (clamped % 60_000) / 1_000;
     let millis = clamped % 1_000;
-    format!("{hours:02}:{minutes:02}:{seconds:02}{decimal_sep}{millis:03}")
+    let _ = write!(
+        out,
+        "{hours:02}:{minutes:02}:{seconds:02}{decimal_sep}{millis:03}"
+    );
 }
 
 /// Writes all requested transcript formats next to `input_path` and returns their paths.

@@ -1,16 +1,16 @@
 [package]
-name = "whisper-shell"
+name = "sonnet"
 version = "0.2.0"
 edition = "2021"
-description = "Windows right-click context menu to transcribe audio and video files locally with OpenAI Whisper (GPU-accelerated via Vulkan)"
+description = "Right-click any audio or video file on Windows to transcribe it locally with OpenAI Whisper. No cloud, no Python, no admin required."
 license = "MIT"
-repository = "https://github.com/koobzaar/whisper-shell"
+repository = "https://github.com/koobzaar/sonnet"
 readme = "README.md"
-keywords = ["whisper", "transcription", "windows", "context-menu", "openai"]
+keywords = ["whisper", "transcription", "windows", "subtitles", "speech-to-text"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
 [[bin]]
-name = "whisper-shell"
+name = "sonnet"
 path = "src/main.rs"
 
 [features]
@@ -34,10 +34,14 @@ whisper-rs = "0.16"
 winreg = "0.55"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

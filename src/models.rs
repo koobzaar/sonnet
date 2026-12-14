@@ -5,12 +5,14 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 const HF_MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+const MIN_VALID_MODEL_BYTES: u64 = 1024 * 1024; // Even ggml-tiny is ~75 MB
+static PART_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Supported OpenAI Whisper precision tiers (GGML format).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -81,12 +83,12 @@ impl WhisperModel {
     /// Human-readable label shown inside the Windows right-click cascading menu.
     pub fn menu_label(&self) -> &'static str {
         match self {
-            Self::Tiny => "Tiny (Fastest — ~75 MB)",
-            Self::Base => "Base (Fast — ~142 MB)",
-            Self::Small => "Small (Balanced — ~466 MB)",
-            Self::Medium => "Medium (High Precision — ~1.5 GB)",
-            Self::LargeV3Turbo => "Large v3 Turbo (Best Speed/Quality — ~1.6 GB)",
-            Self::LargeV3 => "Large v3 (Maximum Precision — ~3.1 GB)",
+            Self::Tiny => "Tiny (Fastest, ~75 MB)",
+            Self::Base => "Base (Fast, ~142 MB)",
+            Self::Small => "Small (Balanced, ~466 MB)",
+            Self::Medium => "Medium (High Precision, ~1.5 GB)",
+            Self::LargeV3Turbo => "Large v3 Turbo (Best Speed/Quality, ~1.6 GB)",
+            Self::LargeV3 => "Large v3 (Maximum Precision, ~3.1 GB)",
         }
     }
 
@@ -149,10 +151,10 @@ impl WhisperModel {
         Ok(models_dir()?.join(self.filename()))
     }
 
-    /// Returns whether this model file is already downloaded locally.
+    /// Returns whether this model file is already downloaded locally and looks valid.
     pub fn is_downloaded(&self) -> Result<bool> {
         let path = self.local_path()?;
-        Ok(path.is_file() && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false))
+        Ok(is_valid_ggml_file(&path))
     }
 
     /// Returns file size in bytes if downloaded.
@@ -172,10 +174,10 @@ impl fmt::Display for WhisperModel {
     }
 }
 
-/// Returns the base data directory (`%LOCALAPPDATA%\whisper-shell` on Windows),
-/// optionally overridden by `WHISPER_SHELL_DATA_DIR`.
+/// Returns the base data directory (`%LOCALAPPDATA%\sonnet` on Windows),
+/// optionally overridden by `SONNET_DATA_DIR`.
 pub fn data_dir() -> Result<PathBuf> {
-    if let Ok(custom) = std::env::var("WHISPER_SHELL_DATA_DIR") {
+    if let Ok(custom) = std::env::var("SONNET_DATA_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
@@ -183,10 +185,10 @@ pub fn data_dir() -> Result<PathBuf> {
     }
     let base_dirs =
         BaseDirs::new().context("Could not determine local application data directory")?;
-    Ok(base_dirs.data_local_dir().join("whisper-shell"))
+    Ok(base_dirs.data_local_dir().join("sonnet"))
 }
 
-/// Returns the models cache directory (`%LOCALAPPDATA%\whisper-shell\models`).
+/// Returns the models cache directory (`%LOCALAPPDATA%\sonnet\models`).
 pub fn models_dir() -> Result<PathBuf> {
     Ok(data_dir()?.join("models"))
 }
@@ -194,7 +196,7 @@ pub fn models_dir() -> Result<PathBuf> {
 /// Ensures the requested Whisper model is downloaded locally, displaying a terminal progress bar.
 pub fn ensure_model_downloaded(model: WhisperModel) -> Result<PathBuf> {
     let dest_path = model.local_path()?;
-    if dest_path.is_file() && fs::metadata(&dest_path)?.len() > 0 {
+    if is_valid_ggml_file(&dest_path) {
         return Ok(dest_path);
     }
 
@@ -270,7 +272,7 @@ where
     F: FnMut(u64, Option<u64>),
 {
     let dest_path = model.local_path()?;
-    if dest_path.is_file() && fs::metadata(&dest_path)?.len() > 0 {
+    if is_valid_ggml_file(&dest_path) {
         return Ok(dest_path);
     }
 
@@ -278,7 +280,26 @@ where
     Ok(dest_path)
 }
 
-/// Downloads the specified model into `dest_path` atomically using a `.part` temp file.
+/// Checks that a cached model file exists, meets minimum size, and begins with a valid GGML magic header.
+pub fn is_valid_ggml_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < MIN_VALID_MODEL_BYTES {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    // GGML whisper models use little-endian magic 0x67676d6c ("lmgg") or "ggml"/"ggmf"/"ggjt".
+    matches!(&magic, b"lmgg" | b"ggml" | b"fmgg" | b"ggmf" | b"tjgg" | b"ggjt")
+}
+
+/// Downloads the specified model into `dest_path` atomically using a unique per-process `.part` file.
 pub fn download_model_streaming<F>(
     model: WhisperModel,
     dest_path: &Path,
@@ -296,7 +317,8 @@ where
     let url = model.download_url();
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .user_agent(concat!("whisper-shell/", env!("CARGO_PKG_VERSION")))
+        .tcp_keepalive(Duration::from_secs(30))
+        .user_agent(concat!("sonnet/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("Failed to create HTTP client")?;
 
@@ -316,10 +338,18 @@ where
     let total_size = response.content_length();
     on_progress(0, total_size);
 
-    let part_path = dest_path.with_extension("bin.part");
+    let seq = PART_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let part_name = format!(
+        "{}.{}.{}.part",
+        model.filename(),
+        std::process::id(),
+        seq
+    );
+    let part_path = dest_path.with_file_name(part_name);
     let download_result = (|| -> Result<u64> {
-        let mut out = File::create(&part_path)
+        let file = File::create(&part_path)
             .with_context(|| format!("Failed to create temp file {}", part_path.display()))?;
+        let mut out = BufWriter::with_capacity(256 * 1024, file);
         let mut buffer = [0u8; 64 * 1024];
         let mut downloaded: u64 = 0;
 
@@ -363,21 +393,35 @@ where
         }
     }
 
-    if downloaded == 0 {
+    if !is_valid_ggml_file(&part_path) {
         let _ = fs::remove_file(&part_path);
-        bail!("Downloaded model file for '{}' was empty", model.id());
+        bail!(
+            "Downloaded model file for '{}' appears invalid or corrupt",
+            model.id()
+        );
     }
 
-    if dest_path.exists() {
-        let _ = fs::remove_file(dest_path);
+    // If a concurrent instance finished downloading the exact same model while we were fetching,
+    // keep the already-committed file intact so we never disrupt a reader.
+    if is_valid_ggml_file(dest_path) {
+        let _ = fs::remove_file(&part_path);
+        return Ok(downloaded);
     }
-    fs::rename(&part_path, dest_path).with_context(|| {
-        format!(
-            "Failed moving downloaded model from {} to {}",
-            part_path.display(),
-            dest_path.display()
-        )
-    })?;
+
+    if let Err(err) = fs::rename(&part_path, dest_path) {
+        if is_valid_ggml_file(dest_path) {
+            let _ = fs::remove_file(&part_path);
+            return Ok(downloaded);
+        }
+        let _ = fs::remove_file(&part_path);
+        return Err(err).with_context(|| {
+            format!(
+                "Failed moving downloaded model from {} to {}",
+                part_path.display(),
+                dest_path.display()
+            )
+        });
+    }
 
     Ok(downloaded)
 }

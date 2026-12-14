@@ -1,22 +1,25 @@
 use crate::audio::decode_to_whisper_pcm;
 use crate::config::AppConfig;
 use crate::gui::{run_installer_gui, run_transcribe_gui};
+use crate::language::{is_supported_language, normalize_language_code};
 use crate::models::{
     ensure_model_downloaded, format_bytes, models_dir, remove_model, WhisperModel,
 };
 use crate::output::{write_outputs, OutputFormat};
 use crate::registry::{install_context_menu, query_status, uninstall_context_menu};
-use crate::transcribe::{hardware_summary, transcribe_samples, TranscribeOptions};
-use anyhow::Result;
+use crate::transcribe::{
+    hardware_summary, select_accelerator, transcribe_samples, TranscribeOptions,
+};
+use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "whisper-shell",
+    name = "sonnet",
     version,
-    about = "Windows right-click context menu to transcribe audio & video locally using OpenAI Whisper (GPU-accelerated)"
+    about = "Right-click any audio or video file on Windows to transcribe locally using OpenAI Whisper"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -25,7 +28,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Add the Windows Explorer right-click "Transcribe with Whisper" menu (no admin needed)
+    /// Add the Windows Explorer right-click "Transcribe with Sonnet" menu (no admin needed)
     Install {
         /// Point the context menu to the current executable path instead of copying to %LOCALAPPDATA%
         #[arg(long)]
@@ -67,7 +70,7 @@ pub struct TranscribeArgs {
     pub language: Option<String>,
 
     /// Translate spoken audio into English
-    #[arg(long)]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub translate: Option<bool>,
 
     /// Number of CPU threads to use
@@ -115,6 +118,9 @@ pub enum ConfigAction {
         /// Default language ('auto' or ISO-639-1 code like 'en', 'pt')
         #[arg(long)]
         language: Option<String>,
+        /// Ask/confirm language in the transcription window before starting
+        #[arg(long)]
+        ask_language: Option<bool>,
         /// Translate speech to English by default
         #[arg(long)]
         translate: Option<bool>,
@@ -165,9 +171,10 @@ pub fn run(cli: Cli) -> Result<()> {
             ConfigAction::Set {
                 formats,
                 language,
+                ask_language,
                 translate,
                 threads,
-            } => cmd_config_set(formats, language, translate, threads),
+            } => cmd_config_set(formats, language, ask_language, translate, threads),
         },
     }
 }
@@ -175,14 +182,14 @@ pub fn run(cli: Cli) -> Result<()> {
 fn cmd_install(in_place: bool) -> Result<()> {
     let exe_path = install_context_menu(in_place)?;
     let exts = crate::registry::all_supported_extensions();
-    println!("Added 'Transcribe with Whisper' to Windows Explorer right-click menu!");
+    println!("Added 'Transcribe with Sonnet' to Windows Explorer right-click menu!");
     println!("  Executable  : {}", exe_path.display());
     println!("  Accelerator : {}", hardware_summary());
     println!("  Extensions  : {} audio & video formats", exts.len());
     println!("  Precision   : Tiny, Base, Small, Medium, Large v3 Turbo, Large v3");
     println!();
     println!("Tip (Windows 11): Right-click any audio/video file -> 'Show more options'");
-    println!("(or press Shift + Right-Click) -> 'Transcribe with Whisper'.");
+    println!("(or press Shift + Right-Click) -> 'Transcribe with Sonnet'.");
     Ok(())
 }
 
@@ -190,7 +197,7 @@ fn cmd_uninstall() -> Result<()> {
     let removed = uninstall_context_menu()?;
     if removed > 0 {
         println!(
-            "Removed 'Transcribe with Whisper' from right-click menu ({removed} extension entries removed)."
+            "Removed 'Transcribe with Sonnet' from right-click menu ({removed} extension entries removed)."
         );
     } else {
         println!("Context menu was not installed (no registry entries found).");
@@ -203,7 +210,7 @@ fn cmd_status() -> Result<()> {
     let cfg = AppConfig::load()?;
     let formats_str = format_list(&cfg.formats);
 
-    println!("whisper-shell v{}", env!("CARGO_PKG_VERSION"));
+    println!("Sonnet v{}", env!("CARGO_PKG_VERSION"));
     println!("--------------------------------------------------");
     println!("Accelerator  : {}", hardware_summary());
     if status.registered_extensions > 0 {
@@ -233,6 +240,7 @@ fn cmd_status() -> Result<()> {
     );
     println!("Outputs      : {formats_str}");
     println!("Language     : {}", cfg.language);
+    println!("Ask language : {}", cfg.ask_language);
     println!("Translate    : {}", cfg.translate);
     println!("Models dir   : {}", models_dir()?.display());
     println!();
@@ -247,11 +255,19 @@ fn cmd_transcribe_cli(args: TranscribeArgs) -> Result<()> {
         .filter(|f| !f.is_empty())
         .unwrap_or(cfg.formats);
     let language = args.language.unwrap_or(cfg.language);
+    if !is_supported_language(&language) {
+        bail!(
+            "Unsupported Whisper language '{}'. Use 'auto' or an ISO-639-1 code like 'en', 'pt', 'es'.",
+            language.trim()
+        );
+    }
+    let language = normalize_language_code(&language);
     let translate = args.translate.unwrap_or(cfg.translate);
     let threads = args.threads.or(cfg.threads);
+    let planned_accel = select_accelerator(Some(args.model), args.cpu, threads);
 
     println!("==================================================");
-    println!("  whisper-shell — Local OpenAI Whisper");
+    println!("  Sonnet | Local OpenAI Whisper");
     println!("==================================================");
     println!("  File        : {}", args.file.display());
     println!(
@@ -259,7 +275,7 @@ fn cmd_transcribe_cli(args: TranscribeArgs) -> Result<()> {
         args.model.id(),
         args.model.description()
     );
-    println!("  Accelerator : {}", hardware_summary());
+    println!("  Accelerator : {}", planned_accel.short_label());
     println!("  Language    : {language}");
     println!("  Formats     : {}", format_list(&formats));
     println!();
@@ -335,6 +351,11 @@ fn cmd_config_show() -> Result<()> {
     println!("Config path : {}", path.display());
     println!("Formats     : {}", format_list(&cfg.formats));
     println!("Language    : {}", cfg.language);
+    println!("Ask language: {}", cfg.ask_language);
+    if !cfg.recent_languages.is_empty() {
+        let ranked = crate::config::ranked_recent_languages(&cfg.recent_languages);
+        println!("Recent langs: {}", ranked.join(", "));
+    }
     println!("Translate   : {}", cfg.translate);
     println!(
         "Threads     : {}",
@@ -348,6 +369,7 @@ fn cmd_config_show() -> Result<()> {
 fn cmd_config_set(
     formats: Option<Vec<OutputFormat>>,
     language: Option<String>,
+    ask_language: Option<bool>,
     translate: Option<bool>,
     threads: Option<usize>,
 ) -> Result<()> {
@@ -358,11 +380,18 @@ fn cmd_config_set(
         }
     }
     if let Some(lang) = language {
-        cfg.language = if lang.trim().is_empty() {
-            "auto".to_string()
-        } else {
-            lang.trim().to_string()
-        };
+        if !is_supported_language(&lang) {
+            bail!(
+                "Unsupported Whisper language '{}'. Use 'auto' or an ISO-639-1 code like 'en', 'pt', 'es'.",
+                lang.trim()
+            );
+        }
+        cfg.language = normalize_language_code(&lang);
+        // Explicit CLI config override resets learned history so the chosen default takes effect immediately.
+        cfg.recent_languages.clear();
+    }
+    if let Some(ask) = ask_language {
+        cfg.ask_language = ask;
     }
     if let Some(tr) = translate {
         cfg.translate = tr;
@@ -398,7 +427,7 @@ mod tests {
     #[test]
     fn parses_transcribe_cli_arguments() {
         let cli = Cli::try_parse_from([
-            "whisper-shell",
+            "sonnet",
             "transcribe",
             "C:\\video.mp4",
             "--model",
@@ -426,7 +455,7 @@ mod tests {
 
     #[test]
     fn parses_no_args_as_installer_gui_mode() {
-        let cli = Cli::try_parse_from(["whisper-shell"]).expect("should parse empty args");
+        let cli = Cli::try_parse_from(["sonnet"]).expect("should parse empty args");
         assert!(cli.command.is_none());
     }
 }
