@@ -207,8 +207,13 @@ fn cmd_status() -> Result<()> {
     println!("--------------------------------------------------");
     println!("Accelerator  : {}", hardware_summary());
     if status.registered_extensions > 0 {
+        let ver_str = status
+            .installed_version
+            .as_deref()
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "v0.1.0 (legacy)".to_string());
         println!(
-            "Context menu : Installed ({}/{} extensions)",
+            "Context menu : Installed {ver_str} ({}/{} extensions)",
             status.registered_extensions, status.total_extensions
         );
         if let Some(cmd) = &status.registered_command {

@@ -90,6 +90,7 @@ pub fn run_transcribe_gui(args: TranscribeArgs) -> Result<()> {
 struct InstallerApp {
     installed_count: usize,
     total_extensions: usize,
+    installed_version: Option<String>,
     hardware: String,
     has_gpu: bool,
     config: AppConfig,
@@ -104,6 +105,7 @@ impl InstallerApp {
             .as_ref()
             .map(|s| s.total_extensions)
             .unwrap_or_else(|| crate::registry::all_supported_extensions().len());
+        let installed_version = status.and_then(|s| s.installed_version);
         let hardware = hardware_summary();
         let has_gpu = hardware.starts_with("GPU");
         let config = AppConfig::load().unwrap_or_default();
@@ -111,6 +113,7 @@ impl InstallerApp {
         Self {
             installed_count,
             total_extensions,
+            installed_version,
             hardware,
             has_gpu,
             config,
@@ -122,7 +125,13 @@ impl InstallerApp {
         if let Ok(status) = query_status() {
             self.installed_count = status.registered_extensions;
             self.total_extensions = status.total_extensions;
+            self.installed_version = status.installed_version;
         }
+    }
+
+    fn needs_update(&self) -> bool {
+        self.installed_count > 0
+            && self.installed_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
     }
 
     fn save_config(&mut self) {
@@ -189,12 +198,25 @@ impl eframe::App for InstallerApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Context Menu:").strong().size(13.0));
-                        if self.installed_count > 0 {
+                        if self.needs_update() {
+                            let prev = self
+                                .installed_version
+                                .as_deref()
+                                .unwrap_or("0.1.0");
+                            pill_badge(
+                                ui,
+                                &format!("v{prev} installed — upgrade to v{} ready", env!("CARGO_PKG_VERSION")),
+                                egui::Color32::from_rgb(56, 44, 34),
+                                egui::Color32::from_rgb(245, 194, 122),
+                            );
+                        } else if self.installed_count > 0 {
                             pill_badge(
                                 ui,
                                 &format!(
-                                    "Active ({}/{} audio & video formats)",
-                                    self.installed_count, self.total_extensions
+                                    "Active v{} ({}/{} formats)",
+                                    env!("CARGO_PKG_VERSION"),
+                                    self.installed_count,
+                                    self.total_extensions
                                 ),
                                 egui::Color32::from_rgb(18, 66, 54),
                                 egui::Color32::from_rgb(110, 231, 183),
@@ -308,9 +330,14 @@ impl eframe::App for InstallerApp {
                         }
                     }
                 } else {
+                    let primary_label = if self.needs_update() {
+                        format!("Update to v{}", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        "Re-register Menu".to_string()
+                    };
                     ui.columns(2, |cols| {
                         let update_btn = egui::Button::new(
-                            egui::RichText::new("Update Context Menu")
+                            egui::RichText::new(&primary_label)
                                 .size(14.0)
                                 .strong()
                                 .color(egui::Color32::WHITE),
@@ -324,7 +351,10 @@ impl eframe::App for InstallerApp {
                                 Ok(_) => {
                                     self.refresh_status();
                                     self.feedback = Some((
-                                        "Updated right-click menu entries.".to_string(),
+                                        format!(
+                                            "Updated to whisper-shell v{} (models & settings preserved).",
+                                            env!("CARGO_PKG_VERSION")
+                                        ),
                                         false,
                                     ));
                                 }

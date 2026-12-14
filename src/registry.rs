@@ -41,6 +41,7 @@ pub fn build_command_line(exe_path: &Path, model: WhisperModel) -> String {
 pub struct InstallStatus {
     pub registered_extensions: usize,
     pub total_extensions: usize,
+    pub installed_version: Option<String>,
     pub registered_command: Option<String>,
     pub installed_exe_path: PathBuf,
     pub installed_exe_exists: bool,
@@ -75,11 +76,15 @@ pub fn install_context_menu(in_place: bool) -> Result<PathBuf> {
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let icon_value = format!("{},0", target_exe.display());
+    let version = env!("CARGO_PKG_VERSION");
 
     for ext in all_supported_extensions() {
         let base_path = format!(
             r"Software\Classes\SystemFileAssociations\{ext}\shell\{MENU_KEY_NAME}"
         );
+        // Clean previous version's subkeys/values so upgrades never leave stale entries behind.
+        let _ = hkcu.delete_subkey_all(&base_path);
+
         let (menu_key, _) = hkcu
             .create_subkey(&base_path)
             .with_context(|| format!("Failed creating registry key HKCU\\{base_path}"))?;
@@ -87,6 +92,7 @@ pub fn install_context_menu(in_place: bool) -> Result<PathBuf> {
         menu_key.set_value("MUIVerb", &MENU_LABEL)?;
         menu_key.set_value("SubCommands", &"")?;
         menu_key.set_value("Icon", &icon_value)?;
+        menu_key.set_value("Version", &version)?;
 
         let (shell_key, _) = menu_key
             .create_subkey("shell")
@@ -159,6 +165,7 @@ pub fn query_status() -> Result<InstallStatus> {
     let extensions = all_supported_extensions();
     let mut registered = 0usize;
     let mut sample_cmd: Option<String> = None;
+    let mut installed_version: Option<String> = None;
 
     for ext in &extensions {
         let base_path = format!(
@@ -166,6 +173,11 @@ pub fn query_status() -> Result<InstallStatus> {
         );
         if let Ok(key) = hkcu.open_subkey(&base_path) {
             registered += 1;
+            if installed_version.is_none() {
+                if let Ok(ver) = key.get_value::<String, _>("Version") {
+                    installed_version = Some(ver);
+                }
+            }
             if sample_cmd.is_none() {
                 let cmd_path = format!(r"shell\{}\command", WhisperModel::Tiny.registry_subkey());
                 if let Ok(cmd_key) = key.open_subkey(&cmd_path) {
@@ -183,6 +195,7 @@ pub fn query_status() -> Result<InstallStatus> {
     Ok(InstallStatus {
         registered_extensions: registered,
         total_extensions: extensions.len(),
+        installed_version,
         registered_command: sample_cmd,
         installed_exe_path,
         installed_exe_exists,
@@ -195,6 +208,7 @@ pub fn query_status() -> Result<InstallStatus> {
     Ok(InstallStatus {
         registered_extensions: 0,
         total_extensions: all_supported_extensions().len(),
+        installed_version: None,
         registered_command: None,
         installed_exe_exists: installed_exe_path.is_file(),
         installed_exe_path,
@@ -214,13 +228,51 @@ fn copy_self_if_needed(src: &Path, dest: &Path) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed creating install directory {}", parent.display()))?;
     }
-    fs::copy(src, dest).with_context(|| {
+
+    // Atomic Windows-safe binary replacement:
+    // 1. Copy new exe to `.new`
+    // 2. Rename existing `.exe` to `.old` (allowed on Windows even if locked/running)
+    // 3. Rename `.new` into place, then best-effort remove `.old`
+    let staging = dest.with_extension("exe.new");
+    let backup = dest.with_extension("exe.old");
+    let _ = fs::remove_file(&backup);
+    let _ = fs::remove_file(&staging);
+
+    fs::copy(src, &staging).with_context(|| {
         format!(
-            "Failed copying executable from {} to {}",
+            "Failed staging executable from {} to {}",
             src.display(),
-            dest.display()
+            staging.display()
         )
     })?;
+
+    let had_existing = dest.exists();
+    if had_existing {
+        if let Err(err) = fs::rename(dest, &backup) {
+            let _ = fs::remove_file(&staging);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed moving previous version {} aside during upgrade",
+                    dest.display()
+                )
+            });
+        }
+    }
+
+    if let Err(err) = fs::rename(&staging, dest) {
+        if had_existing {
+            let _ = fs::rename(&backup, dest);
+        }
+        let _ = fs::remove_file(&staging);
+        return Err(err).with_context(|| {
+            format!(
+                "Failed placing upgraded executable at {}",
+                dest.display()
+            )
+        });
+    }
+
+    let _ = fs::remove_file(&backup);
     Ok(())
 }
 
