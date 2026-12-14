@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const HF_MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
@@ -53,6 +54,18 @@ impl WhisperModel {
         }
     }
 
+    /// Human-readable short display name.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Tiny => "Tiny",
+            Self::Base => "Base",
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::LargeV3Turbo => "Large v3 Turbo",
+            Self::LargeV3 => "Large v3",
+        }
+    }
+
     /// Sort-prefixed registry subkey name to keep Windows Explorer submenu ordered.
     pub fn registry_subkey(&self) -> &'static str {
         match self {
@@ -77,7 +90,7 @@ impl WhisperModel {
         }
     }
 
-    /// Short description for CLI tables and setup menu.
+    /// Short description for UI and CLI tables.
     pub fn description(&self) -> &'static str {
         match self {
             Self::Tiny => "Fastest draft transcription",
@@ -98,6 +111,19 @@ impl WhisperModel {
             Self::Medium => "~1.5 GB",
             Self::LargeV3Turbo => "~1.6 GB",
             Self::LargeV3 => "~3.1 GB",
+        }
+    }
+
+    /// Conservative VRAM estimate (weights + KV cache + compute buffers) for GPU eligibility checks.
+    pub fn estimated_vram_bytes(&self) -> usize {
+        const MB: usize = 1024 * 1024;
+        match self {
+            Self::Tiny => 350 * MB,
+            Self::Base => 550 * MB,
+            Self::Small => 1_200 * MB,
+            Self::Medium => 2_800 * MB,
+            Self::LargeV3Turbo => 2_900 * MB,
+            Self::LargeV3 => 4_800 * MB,
         }
     }
 
@@ -165,33 +191,109 @@ pub fn models_dir() -> Result<PathBuf> {
     Ok(data_dir()?.join("models"))
 }
 
-/// Ensures the requested Whisper model is downloaded locally, downloading it with
-/// a progress bar on first use.
+/// Ensures the requested Whisper model is downloaded locally, displaying a terminal progress bar.
 pub fn ensure_model_downloaded(model: WhisperModel) -> Result<PathBuf> {
     let dest_path = model.local_path()?;
     if dest_path.is_file() && fs::metadata(&dest_path)?.len() > 0 {
         return Ok(dest_path);
     }
 
-    download_model(model, &dest_path)?;
+    println!(
+        "Downloading OpenAI Whisper '{}' model ({})...",
+        model.id(),
+        model.size_hint()
+    );
+    println!("  Source: {}", model.download_url());
+
+    let mut pb: Option<ProgressBar> = None;
+    let cancel = AtomicBool::new(false);
+    let downloaded = download_model_streaming(
+        model,
+        &dest_path,
+        |done, total| {
+            let bar = pb.get_or_insert_with(|| match total {
+                Some(len) => {
+                    let b = ProgressBar::new(len);
+                    b.set_style(
+                        ProgressStyle::with_template(
+                            "  [{elapsed_precise}] [{bar:36.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+                        )
+                        .unwrap()
+                        .progress_chars("=> "),
+                    );
+                    b
+                }
+                None => {
+                    let b = ProgressBar::new_spinner();
+                    b.set_style(
+                        ProgressStyle::with_template(
+                            "  [{elapsed_precise}] {spinner} {bytes} downloaded",
+                        )
+                        .unwrap(),
+                    );
+                    b
+                }
+            });
+            bar.set_position(done);
+        },
+        &cancel,
+    );
+
+    match downloaded {
+        Ok(bytes) => {
+            if let Some(bar) = pb {
+                bar.finish_and_clear();
+            }
+            println!(
+                "  Saved model to {} ({})",
+                dest_path.display(),
+                format_bytes(bytes)
+            );
+            Ok(dest_path)
+        }
+        Err(err) => {
+            if let Some(bar) = pb {
+                bar.abandon();
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Ensures the requested model is downloaded, reporting progress via callback and supporting cancellation.
+pub fn ensure_model_downloaded_with_progress<F>(
+    model: WhisperModel,
+    on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<PathBuf>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let dest_path = model.local_path()?;
+    if dest_path.is_file() && fs::metadata(&dest_path)?.len() > 0 {
+        return Ok(dest_path);
+    }
+
+    download_model_streaming(model, &dest_path, on_progress, cancel)?;
     Ok(dest_path)
 }
 
 /// Downloads the specified model into `dest_path` atomically using a `.part` temp file.
-pub fn download_model(model: WhisperModel, dest_path: &Path) -> Result<()> {
+pub fn download_model_streaming<F>(
+    model: WhisperModel,
+    dest_path: &Path,
+    mut on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<u64>
+where
+    F: FnMut(u64, Option<u64>),
+{
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create models directory {}", parent.display()))?;
     }
 
     let url = model.download_url();
-    println!(
-        "Downloading OpenAI Whisper '{}' model ({})...",
-        model.id(),
-        model.size_hint()
-    );
-    println!("  Source: {url}");
-
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .user_agent(concat!("whisper-shell/", env!("CARGO_PKG_VERSION")))
@@ -212,27 +314,7 @@ pub fn download_model(model: WhisperModel, dest_path: &Path) -> Result<()> {
     }
 
     let total_size = response.content_length();
-    let pb = match total_size {
-        Some(len) => {
-            let pb = ProgressBar::new(len);
-            pb.set_style(
-                ProgressStyle::with_template(
-                    "  [{elapsed_precise}] [{bar:36.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
-                )
-                .unwrap()
-                .progress_chars("=> "),
-            );
-            pb
-        }
-        None => {
-            let pb = ProgressBar::new_spinner();
-            pb.set_style(
-                ProgressStyle::with_template("  [{elapsed_precise}] {spinner} {bytes} downloaded")
-                    .unwrap(),
-            );
-            pb
-        }
-    };
+    on_progress(0, total_size);
 
     let part_path = dest_path.with_extension("bin.part");
     let download_result = (|| -> Result<u64> {
@@ -242,6 +324,9 @@ pub fn download_model(model: WhisperModel, dest_path: &Path) -> Result<()> {
         let mut downloaded: u64 = 0;
 
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Download cancelled by user");
+            }
             let read = response
                 .read(&mut buffer)
                 .context("Network error while downloading model")?;
@@ -251,7 +336,7 @@ pub fn download_model(model: WhisperModel, dest_path: &Path) -> Result<()> {
             out.write_all(&buffer[..read])
                 .context("Failed writing model data to disk")?;
             downloaded += read as u64;
-            pb.set_position(downloaded);
+            on_progress(downloaded, total_size);
         }
 
         out.flush().context("Failed flushing model file")?;
@@ -259,12 +344,8 @@ pub fn download_model(model: WhisperModel, dest_path: &Path) -> Result<()> {
     })();
 
     let downloaded = match download_result {
-        Ok(bytes) => {
-            pb.finish_and_clear();
-            bytes
-        }
+        Ok(bytes) => bytes,
         Err(err) => {
-            pb.abandon();
             let _ = fs::remove_file(&part_path);
             return Err(err);
         }
@@ -298,12 +379,7 @@ pub fn download_model(model: WhisperModel, dest_path: &Path) -> Result<()> {
         )
     })?;
 
-    println!(
-        "  Saved model to {} ({})",
-        dest_path.display(),
-        format_bytes(downloaded)
-    );
-    Ok(())
+    Ok(downloaded)
 }
 
 /// Removes a cached model file from disk. Returns `true` if a file was removed.
@@ -361,6 +437,7 @@ mod tests {
             assert!(model.filename().starts_with("ggml-"));
             assert!(model.filename().ends_with(".bin"));
             assert!(model.download_url().starts_with("https://huggingface.co/"));
+            assert!(model.estimated_vram_bytes() >= 300 * 1024 * 1024);
         }
 
         assert_eq!(WhisperModel::ALL.len(), 6);
