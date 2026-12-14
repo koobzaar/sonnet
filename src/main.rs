@@ -1,3 +1,10 @@
+use clap::Parser;
+use whisper_shell::cli::{run, Cli};
+
 fn main() {
-    println!("whisper-shell");
+    let cli = Cli::parse();
+    if let Err(err) = run(cli) {
+        eprintln!("Error: {err:#}");
+        std::process::exit(1);
+    }
 }
